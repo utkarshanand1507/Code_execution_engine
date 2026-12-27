@@ -40,41 +40,55 @@ public class DockerExecutionService {
                 ? defaultTimeout
                 : Math.min(Math.max(requestedTimeoutSeconds, 1), maxTimeout);
 
+        SandboxProperties.Docker dockerProps = props.docker();
+        String network = (dockerProps != null && dockerProps.network() != null && !dockerProps.network().isBlank())
+                ? dockerProps.network() : "none";
+        String cpus = (dockerProps != null && dockerProps.cpus() != null && !dockerProps.cpus().isBlank())
+                ? dockerProps.cpus() : "1";
+        String memory = (dockerProps != null && dockerProps.memory() != null && !dockerProps.memory().isBlank())
+                ? dockerProps.memory() : "256m";
+        int pidsLimit = (dockerProps != null && dockerProps.pidsLimit() > 0)
+                ? dockerProps.pidsLimit() : 64;
+
         List<String> cmd = new ArrayList<>(List.of(
                 "docker", "run", "-i", "--rm",
                 "--name", containerName,
-                "--network", props.docker().network(),
-                "--cpus", props.docker().cpus(),
-                "--memory", props.docker().memory(),
-                "--pids-limit", String.valueOf(props.docker().pidsLimit())
+                "--network", network,
+                "--cpus", cpus,
+                "--memory", memory,
+                "--pids-limit", String.valueOf(pidsLimit)
         ));
 
-        if (props.docker().memorySwap() != null && !props.docker().memorySwap().isBlank()) {
-            cmd.add("--memory-swap");
-            cmd.add(props.docker().memorySwap());
-        }
-        if (props.docker().user() != null && !props.docker().user().isBlank()) {
-            cmd.add("--user");
-            cmd.add(props.docker().user());
-        }
-        if (props.docker().init()) {
-            cmd.add("--init");
-        }
-        if (props.docker().capDropAll()) {
-            cmd.add("--cap-drop=ALL");
-        }
-        if (props.docker().noNewPrivileges()) {
-            cmd.add("--security-opt=no-new-privileges");
-        }
-        if (props.docker().readOnly()) {
-            cmd.add("--read-only");
-            if (props.docker().tmpfs() != null && !props.docker().tmpfs().isBlank()) {
-                cmd.add("--tmpfs");
-                cmd.add(props.docker().tmpfs());
+        if (dockerProps != null) {
+            if (dockerProps.memorySwap() != null && !dockerProps.memorySwap().isBlank()) {
+                cmd.add("--memory-swap");
+                cmd.add(dockerProps.memorySwap());
+            }
+            if (dockerProps.user() != null && !dockerProps.user().isBlank()) {
+                cmd.add("--user");
+                cmd.add(dockerProps.user());
+            }
+            if (dockerProps.init()) {
+                cmd.add("--init");
+            }
+            if (dockerProps.capDropAll()) {
+                cmd.add("--cap-drop=ALL");
+            }
+            if (dockerProps.noNewPrivileges()) {
+                cmd.add("--security-opt=no-new-privileges");
+            }
+            if (dockerProps.readOnly()) {
+                cmd.add("--read-only");
+                if (dockerProps.tmpfs() != null && !dockerProps.tmpfs().isBlank()) {
+                    cmd.add("--tmpfs");
+                    cmd.add(dockerProps.tmpfs());
+                }
             }
         }
 
-        cmd.add(props.image());
+        String image = (props.image() != null && !props.image().isBlank())
+                ? props.image() : "python:3.12-alpine";
+        cmd.add(image);
         cmd.add("python");
         cmd.add("-");
 
