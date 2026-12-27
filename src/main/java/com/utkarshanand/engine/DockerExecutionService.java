@@ -1,202 +1,155 @@
 package com.utkarshanand.engine;
 
-import java.io.IOException;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import org.springframework.stereotype.Service;
 
 @Service
 public class DockerExecutionService {
 
-    private static final int MAX_OUTPUT_BYTES = 64 * 1024;
-    private final SandboxProperties sandbox;
-    private final ExecutorService streamPool = Executors.newCachedThreadPool();
+    private final SandboxProperties props;
 
-    public DockerExecutionService(SandboxProperties sandbox) {
-        this.sandbox = sandbox;
+    public DockerExecutionService(SandboxProperties props) {
+        this.props = props;
     }
 
     public ExecutionResult execute(ExecutionRequest request) {
-        long startNanos = System.nanoTime();
-        String jobId = UUID.randomUUID().toString().substring(0, 8);
-        String containerName = "cee-" + jobId;
+        return executePython(request.code(), request.timeoutSeconds());
+    }
 
-        Path scratchRoot = Path.of(
-            (sandbox.scratchRoot() == null || sandbox.scratchRoot().isBlank())
-                ? System.getProperty("java.io.tmpdir")
-                : sandbox.scratchRoot()
-        );
-        Path jobDir = scratchRoot.resolve(containerName);
+    public ExecutionResult executePython(String code) {
+        return executePython(code, null);
+    }
 
+    public ExecutionResult executePython(String code, Integer requestedTimeoutSeconds) {
+        long start = System.currentTimeMillis();
+        String containerName = "cee-" + UUID.randomUUID();
+
+        int defaultTimeout = Math.max(1, props.defaultTimeoutSeconds());
+        int maxTimeout = Math.max(defaultTimeout, props.maxTimeoutSeconds());
+        int timeoutSec = (requestedTimeoutSeconds == null)
+                ? defaultTimeout
+                : Math.min(Math.max(requestedTimeoutSeconds, 1), maxTimeout);
+
+        List<String> cmd = new ArrayList<>(List.of(
+                "docker", "run", "-i", "--rm",
+                "--name", containerName,
+                "--network", props.docker().network(),
+                "--cpus", props.docker().cpus(),
+                "--memory", props.docker().memory(),
+                "--pids-limit", String.valueOf(props.docker().pidsLimit())
+        ));
+
+        if (props.docker().memorySwap() != null && !props.docker().memorySwap().isBlank()) {
+            cmd.add("--memory-swap");
+            cmd.add(props.docker().memorySwap());
+        }
+        if (props.docker().user() != null && !props.docker().user().isBlank()) {
+            cmd.add("--user");
+            cmd.add(props.docker().user());
+        }
+        if (props.docker().init()) {
+            cmd.add("--init");
+        }
+        if (props.docker().capDropAll()) {
+            cmd.add("--cap-drop=ALL");
+        }
+        if (props.docker().noNewPrivileges()) {
+            cmd.add("--security-opt=no-new-privileges");
+        }
+        if (props.docker().readOnly()) {
+            cmd.add("--read-only");
+            if (props.docker().tmpfs() != null && !props.docker().tmpfs().isBlank()) {
+                cmd.add("--tmpfs");
+                cmd.add(props.docker().tmpfs());
+            }
+        }
+
+        cmd.add(props.image());
+        cmd.add("python");
+        cmd.add("-");
+
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+
+        ExecutorService readerPool = Executors.newSingleThreadExecutor();
         try {
-            Files.createDirectories(jobDir);
-            Files.writeString(jobDir.resolve("Main.java"), request.code(), StandardCharsets.UTF_8);
+            Process process = pb.start();
 
-            int timeoutSeconds = (request.timeoutSeconds() != null && request.timeoutSeconds() > 0)
-                ? request.timeoutSeconds()
-                : Math.max(1, sandbox.defaultTimeoutSeconds());
+            try (OutputStream stdin = process.getOutputStream()) {
+                stdin.write(code.getBytes(StandardCharsets.UTF_8));
+                stdin.flush();
+            }
 
-            List<String> command = buildDockerCommand(jobDir, containerName);
-            ProcessBuilder builder = new ProcessBuilder(command);
-            builder.redirectErrorStream(false);
+            int maxBytes = Math.max(1024, props.maxOutputBytes());
+            Future<String> outputFuture = readerPool.submit(() -> readCappedOutput(process.getInputStream(), maxBytes));
 
-            Process process = builder.start();
-
-            Future<String> stdoutFuture = streamPool.submit(readBounded(process.getInputStream()));
-            Future<String> stderrFuture = streamPool.submit(readBounded(process.getErrorStream()));
-
-            boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
-            long elapsedMs = Duration.ofNanos(System.nanoTime() - startNanos).toMillis();
+            boolean finished = process.waitFor(timeoutSec, TimeUnit.SECONDS);
+            long elapsed = System.currentTimeMillis() - start;
 
             if (!finished) {
-                forceRemoveContainer(containerName);
                 process.destroyForcibly();
-                cancelQuietly(stdoutFuture);
-                cancelQuietly(stderrFuture);
+                forceRemoveContainer(containerName);
+                outputFuture.cancel(true);
                 return new ExecutionResult(
-                    "TIMEOUT",
-                    -1,
-                    "",
-                    "Execution timed out after " + timeoutSeconds + "s",
-                    elapsedMs
+                        "TIMEOUT", -1, "",
+                        "Execution timed out after " + timeoutSec + "s", elapsed
                 );
             }
 
-            String stdout = awaitStream(stdoutFuture);
-            String stderr = awaitStream(stderrFuture);
+            String output = outputFuture.get(2, TimeUnit.SECONDS);
             int exitCode = process.exitValue();
-
-            String status = switch (exitCode) {
-                case 0 -> "OK";
-                case 1 -> stderr.contains("error:") ? "COMPILE_ERROR" : "RUNTIME_ERROR";
-                default -> "RUNTIME_ERROR";
-            };
-
-            return new ExecutionResult(status, exitCode, stdout, stderr, elapsedMs);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+            String status = (exitCode == 0) ? "OK" : "ERROR";
+            return new ExecutionResult(status, exitCode, output, "", elapsed);
+        } catch (Exception e) {
             forceRemoveContainer(containerName);
-            long elapsedMs = Duration.ofNanos(System.nanoTime() - startNanos).toMillis();
-            return new ExecutionResult("SYSTEM_ERROR", -1, "", "Execution interrupted", elapsedMs);
-        } catch (IOException e) {
-            forceRemoveContainer(containerName);
-            long elapsedMs = Duration.ofNanos(System.nanoTime() - startNanos).toMillis();
-            return new ExecutionResult("SYSTEM_ERROR", -1, "", e.getMessage(), elapsedMs);
+            long elapsed = System.currentTimeMillis() - start;
+            return new ExecutionResult("ERROR", -1, "", e.getMessage(), elapsed);
         } finally {
-            deleteRecursively(jobDir);
+            readerPool.shutdownNow();
         }
     }
 
-    private List<String> buildDockerCommand(Path jobDir, String containerName) {
-        String mountPath = jobDir.toAbsolutePath().toString().replace('\\', '/');
-        String image = (sandbox.image() == null || sandbox.image().isBlank())
-            ? "eclipse-temurin:21-jdk"
-            : sandbox.image();
+    private String readCappedOutput(InputStream in, int maxBytes) throws Exception {
+        byte[] buffer = new byte[4096];
+        int totalRead = 0;
+        boolean truncated = false;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
 
-        List<String> cmd = new ArrayList<>();
-        cmd.add("docker");
-        cmd.add("run");
-        cmd.add("--rm");
-        cmd.add("--name");
-        cmd.add(containerName);
-        cmd.add("--network");
-        cmd.add(sandbox.network());
-        cmd.add("--memory");
-        cmd.add(sandbox.memory());
-        cmd.add("--cpus");
-        cmd.add(sandbox.cpus());
-        cmd.add("--pids-limit");
-        cmd.add(String.valueOf(sandbox.pidsLimit()));
-        cmd.add("--read-only");
-        cmd.add("--cap-drop=ALL");
-        cmd.add("--security-opt=no-new-privileges");
-        cmd.add("--tmpfs");
-        cmd.add("/tmp:rw,noexec,nosuid,size=32m");
-        cmd.add("-v");
-        cmd.add(mountPath + ":/workspace");
-        cmd.add("-w");
-        cmd.add("/workspace");
-        cmd.add(image);
-        cmd.add("sh");
-        cmd.add("-c");
-        cmd.add("javac Main.java && java Main");
-        return cmd;
-    }
-
-    private Callable<String> readBounded(InputStream input) {
-        return () -> {
-            byte[] buffer = new byte[4096];
-            int total = 0;
-            StringBuilder out = new StringBuilder();
-            int read;
-            while ((read = input.read(buffer)) != -1) {
-                int allowed = Math.min(read, MAX_OUTPUT_BYTES - total);
-                if (allowed > 0) {
-                    out.append(new String(buffer, 0, allowed, StandardCharsets.UTF_8));
-                    total += allowed;
+        try (InputStream stream = in) {
+            int n;
+            while ((n = stream.read(buffer)) != -1) {
+                if (totalRead < maxBytes) {
+                    int toCopy = Math.min(n, maxBytes - totalRead);
+                    out.write(buffer, 0, toCopy);
+                    totalRead += toCopy;
+                }
+                if (n > 0 && totalRead >= maxBytes) {
+                    truncated = true;
                 }
             }
-            if (total >= MAX_OUTPUT_BYTES) {
-                out.append("\n[output truncated]");
-            }
-            return out.toString();
-        };
-    }
-
-    private String awaitStream(Future<String> future) {
-        try {
-            return future.get(5, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return "";
-        } catch (ExecutionException | TimeoutException e) {
-            return "";
         }
-    }
 
-    private void cancelQuietly(Future<String> future) {
-        future.cancel(true);
+        String text = out.toString(StandardCharsets.UTF_8);
+        return truncated ? text + "\n[output truncated]" : text;
     }
 
     private void forceRemoveContainer(String containerName) {
         try {
-            new ProcessBuilder("docker", "rm", "-f", containerName)
-                .redirectErrorStream(true)
-                .start()
-                .waitFor(5, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } catch (IOException ignored) {
-        }
-    }
-
-    private void deleteRecursively(Path root) {
-        if (Files.notExists(root)) {
-            return;
-        }
-        try (var walk = Files.walk(root)) {
-            walk.sorted(Comparator.reverseOrder())
-                .forEach(path -> {
-                    try {
-                        Files.deleteIfExists(path);
-                    } catch (IOException ignored) {
-                    }
-                });
-        } catch (IOException ignored) {
+            Process rm = new ProcessBuilder("docker", "rm", "-f", containerName)
+                    .redirectErrorStream(true)
+                    .start();
+            rm.waitFor(5, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
         }
     }
 }
