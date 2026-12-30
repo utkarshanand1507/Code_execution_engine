@@ -22,7 +22,3 @@ The Code Execution Engine is an asynchronous REST microservice built with **Spri
 
 * **Local Baseline:** Verified on local Docker setups with tuned concurrency and clean post-burst recovery.
 * **Target Profile:** Architected toward ~19 jobs/sec mixed-burst throughput via warm-pool reuse, Engine API routing, and backpressure tuning in daemon-backed production environments.
-
-
-## Architecture
-...
