@@ -1,29 +1,77 @@
 package com.utkarshanand.engine;
 
+import com.utkarshanand.engine.sandbox.JavaWarmContainerPool;
+import com.utkarshanand.engine.sandbox.WarmContainerPool;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 @Service
 public class DockerExecutionService {
 
     private final SandboxProperties props;
+    private final WarmContainerPool pythonPool;
+    private final JavaWarmContainerPool javaPool;
 
     public DockerExecutionService(SandboxProperties props) {
+        this(props, null, null);
+    }
+
+    @Autowired
+    public DockerExecutionService(
+            SandboxProperties props,
+            @Autowired(required = false) WarmContainerPool pythonPool,
+            @Autowired(required = false) JavaWarmContainerPool javaPool) {
         this.props = props;
+        this.pythonPool = pythonPool;
+        this.javaPool = javaPool;
     }
 
     public ExecutionResult execute(ExecutionRequest request) {
+        String lang = resolveLanguage(request);
+        if ("JAVA".equals(lang)) {
+            return executeJava(request.code(), request.timeoutSeconds());
+        }
         return executePython(request.code(), request.timeoutSeconds());
+    }
+
+    public ExecutionResult executeJava(String code, Integer requestedTimeoutSeconds) {
+        long start = System.currentTimeMillis();
+        int timeoutSec = resolveTimeout(requestedTimeoutSeconds);
+
+        if (javaPool != null && javaPool.isEnabled()) {
+            try (JavaWarmContainerPool.Lease lease = javaPool.acquire(Duration.ofSeconds(20))) {
+                WarmContainerPool.ExecResult res = javaPool.execInLease(lease, code, timeoutSec);
+                long elapsed = System.currentTimeMillis() - start;
+                if (res.timedOut()) {
+                    return new ExecutionResult(
+                            "TIMEOUT", -1, "",
+                            "Java execution timed out after " + timeoutSec + "s", elapsed
+                    );
+                }
+                String status = (res.exitCode() == 0) ? "OK" : "ERROR";
+                String stdout = (res.exitCode() == 0) ? res.output() : "";
+                String stderr = (res.exitCode() == 0) ? "" : res.output();
+                return new ExecutionResult(status, res.exitCode(), stdout, stderr, elapsed);
+            } catch (Exception e) {
+                long elapsed = System.currentTimeMillis() - start;
+                return new ExecutionResult("ERROR", -1, "", e.getMessage(), elapsed);
+            }
+        }
+        return new ExecutionResult("ERROR", -1, "", "Java sandbox pool is disabled", System.currentTimeMillis() - start);
     }
 
     public ExecutionResult executePython(String code) {
@@ -32,14 +80,29 @@ public class DockerExecutionService {
 
     public ExecutionResult executePython(String code, Integer requestedTimeoutSeconds) {
         long start = System.currentTimeMillis();
+        int timeoutSec = resolveTimeout(requestedTimeoutSeconds);
+
+        if (pythonPool != null) {
+            try (WarmContainerPool.Lease lease = pythonPool.acquire(Duration.ofSeconds(15))) {
+                WarmContainerPool.ExecResult res = pythonPool.execInLease(lease, code, timeoutSec);
+                long elapsed = System.currentTimeMillis() - start;
+                if (res.timedOut()) {
+                    return new ExecutionResult(
+                            "TIMEOUT", -1, "",
+                            "Execution timed out after " + timeoutSec + "s", elapsed
+                    );
+                }
+                String status = (res.exitCode() == 0) ? "OK" : "ERROR";
+                String stdout = (res.exitCode() == 0) ? res.output() : "";
+                String stderr = (res.exitCode() == 0) ? "" : res.output();
+                return new ExecutionResult(status, res.exitCode(), stdout, stderr, elapsed);
+            } catch (Exception e) {
+                long elapsed = System.currentTimeMillis() - start;
+                return new ExecutionResult("ERROR", -1, "", e.getMessage(), elapsed);
+            }
+        }
+
         String containerName = "cee-" + UUID.randomUUID();
-
-        int defaultTimeout = Math.max(1, props.defaultTimeoutSeconds());
-        int maxTimeout = Math.max(defaultTimeout, props.maxTimeoutSeconds());
-        int timeoutSec = (requestedTimeoutSeconds == null)
-                ? defaultTimeout
-                : Math.min(Math.max(requestedTimeoutSeconds, 1), maxTimeout);
-
         SandboxProperties.Docker dockerProps = props.docker();
         String network = (dockerProps != null && dockerProps.network() != null && !dockerProps.network().isBlank())
                 ? dockerProps.network() : "none";
@@ -68,15 +131,9 @@ public class DockerExecutionService {
                 cmd.add("--user");
                 cmd.add(dockerProps.user());
             }
-            if (dockerProps.init()) {
-                cmd.add("--init");
-            }
-            if (dockerProps.capDropAll()) {
-                cmd.add("--cap-drop=ALL");
-            }
-            if (dockerProps.noNewPrivileges()) {
-                cmd.add("--security-opt=no-new-privileges");
-            }
+            if (dockerProps.init()) cmd.add("--init");
+            if (dockerProps.capDropAll()) cmd.add("--cap-drop=ALL");
+            if (dockerProps.noNewPrivileges()) cmd.add("--security-opt=no-new-privileges");
             if (dockerProps.readOnly()) {
                 cmd.add("--read-only");
                 if (dockerProps.tmpfs() != null && !dockerProps.tmpfs().isBlank()) {
@@ -98,7 +155,6 @@ public class DockerExecutionService {
         ExecutorService readerPool = Executors.newSingleThreadExecutor();
         try {
             Process process = pb.start();
-
             try (OutputStream stdin = process.getOutputStream()) {
                 stdin.write(code.getBytes(StandardCharsets.UTF_8));
                 stdin.flush();
@@ -114,10 +170,7 @@ public class DockerExecutionService {
                 process.destroyForcibly();
                 forceRemoveContainer(containerName);
                 outputFuture.cancel(true);
-                return new ExecutionResult(
-                        "TIMEOUT", -1, "",
-                        "Execution timed out after " + timeoutSec + "s", elapsed
-                );
+                return new ExecutionResult("TIMEOUT", -1, "", "Execution timed out after " + timeoutSec + "s", elapsed);
             }
 
             String output = outputFuture.get(2, TimeUnit.SECONDS);
@@ -131,6 +184,25 @@ public class DockerExecutionService {
         } finally {
             readerPool.shutdownNow();
         }
+    }
+
+    private int resolveTimeout(Integer requestedTimeoutSeconds) {
+        int defaultTimeout = Math.max(1, props.defaultTimeoutSeconds());
+        int maxTimeout = Math.max(defaultTimeout, props.maxTimeoutSeconds());
+        return (requestedTimeoutSeconds == null)
+                ? defaultTimeout
+                : Math.min(Math.max(requestedTimeoutSeconds, 1), maxTimeout);
+    }
+
+    private String resolveLanguage(ExecutionRequest request) {
+        if (request == null) return "PYTHON";
+        try {
+            Method m = request.getClass().getMethod("language");
+            Object val = m.invoke(request);
+            if (val != null) return val.toString().trim().toUpperCase(Locale.ROOT);
+        } catch (ReflectiveOperationException ignored) {
+        }
+        return "PYTHON";
     }
 
     private String readCappedOutput(InputStream in, int maxBytes) throws Exception {
@@ -147,12 +219,9 @@ public class DockerExecutionService {
                     out.write(buffer, 0, toCopy);
                     totalRead += toCopy;
                 }
-                if (n > 0 && totalRead >= maxBytes) {
-                    truncated = true;
-                }
+                if (n > 0 && totalRead >= maxBytes) truncated = true;
             }
         }
-
         String text = out.toString(StandardCharsets.UTF_8);
         return truncated ? text + "\n[output truncated]" : text;
     }

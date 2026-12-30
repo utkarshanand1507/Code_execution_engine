@@ -10,5 +10,17 @@ public record ExecutionRequest(
     String code,
 
     @Positive(message = "timeoutSeconds must be positive")
-    Integer timeoutSeconds
-) {}
+    Integer timeoutSeconds,
+
+    String language
+) {
+    public ExecutionRequest {
+        language = (language == null || language.isBlank())
+                ? "PYTHON"
+                : language.trim().toUpperCase();
+    }
+
+    public ExecutionRequest(String code, Integer timeoutSeconds) {
+        this(code, timeoutSeconds, "PYTHON");
+    }
+}
